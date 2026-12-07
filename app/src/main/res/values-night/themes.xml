@@ -1,6 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:tools="http://schemas.android.com/tools">
-  <style name="Base.AppTheme" parent="Theme.Material3.DayNight.NoActionBar">
-  </style>
-
-  <style name="AppTheme" parent="Base.AppTheme" />
+    <!-- 夜间模式下主题颜色由 values-night/colors.xml 提供，无需重复定义 -->
 </resources>

@@ -1,953 +1,800 @@
 package com.ajun.filetransfer;
 
 import android.content.Context;
-import android.content.Intent;
-import android.content.res.AssetManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.util.Log;
 
-import androidx.localbroadcastmanager.content.LocalBroadcastManager;
-
 import org.json.JSONArray;
-import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.InetAddress;
-import java.net.NetworkInterface;
-import java.net.SocketException;
-import java.net.URLDecoder;
-import java.text.SimpleDateFormat;
+import java.io.RandomAccessFile;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Date;
-import java.util.Enumeration;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 import fi.iki.elonen.NanoHTTPD;
+import fi.iki.elonen.NanoHTTPD.Response.Status;
 
+/**
+ * 局域网 HTTP 服务。
+ *
+ * 传输协议要点（相对旧版的改动）：
+ * 1. 上传改为「分片 + 偏移量」的裸流 PUT，服务端边收边写盘，不再整文件进内存、也不再复制两次；
+ * 2. 上传中断后重新初始化即可拿到已上传字节数，实现断点续传；
+ * 3. 下载支持 Range，浏览器/下载器都能续传，同时记录进度；
+ * 4. 所有接口返回严格 UTF-8 JSON，文件名用 RFC 5987 编码，杜绝中文乱码。
+ */
 public class FileServer extends NanoHTTPD {
 
     private static final String TAG = "FileServer";
-    public static final String ACTION_PROGRESS = "com.ajun.filetransfer.PROGRESS";
+    public static final int CHUNK_SIZE = 4 * 1024 * 1024;
+    private static final int MAX_JSON_BODY = 1 * 1024 * 1024;
 
-    private final File sharedDirectory;
     private final Context context;
-    private final File tempDirectory;
-    private final Map<String, PendingInfo> pendingMap = new HashMap<>();
-    private final Map<String, UserSession> userSessions = new ConcurrentHashMap<>();
-    private final Map<String, List<PendingPush>> pendingPushes = new ConcurrentHashMap<>();
-    private final Map<String, List<PendingPush>> outgoingPushes = new ConcurrentHashMap<>();
-    private final Map<String, List<String>> userReceivedFiles = new ConcurrentHashMap<>();
+    private final TransferCenter center;
+    private final Map<String, Upload> uploads = new ConcurrentHashMap<>();
+    private final File thumbDir;
+    private volatile byte[] indexHtml;
 
-    static class UserSession {
-        String userName;
-        String ip;
-        long lastActive;
-    }
-
-    static class PendingPush {
-        String fileName;
-        long fileSize;
-        String downloadUrl;
-        String sender;
-        String targetUser;
-        File tempFile;
-    }
-
-    static class PendingInfo {
+    static class Upload {
         String id;
-        String originalName;
-        long fileSize;
-        File tempFile;
+        File part;
+        long size;
+        String name;
+        String sid;
+        String mime;
+        long lastActive = System.currentTimeMillis();
     }
 
-    public FileServer(int port, File sharedDir, Context context) {
+    public FileServer(Context context, int port) {
         super(port);
-        this.sharedDirectory = sharedDir;
-        this.context = context;
-        tempDirectory = new File(context.getCacheDir(), "pending");
-        if (!tempDirectory.exists()) tempDirectory.mkdirs();
-        if (!sharedDirectory.exists()) sharedDirectory.mkdirs();
-
-        UserSession appUser = new UserSession();
-        appUser.userName = "手机";
-        appUser.ip = "127.0.0.1";
-        appUser.lastActive = System.currentTimeMillis();
-        userSessions.put("手机", appUser);
-        Log.d(TAG, "已注册App端用户: 手机");
+        this.context = context.getApplicationContext();
+        this.center = TransferCenter.get(this.context);
+        this.thumbDir = new File(this.context.getCacheDir(), "thumbs");
+        if (!thumbDir.exists()) thumbDir.mkdirs();
     }
+
+    // ==================== 路由 ====================
 
     @Override
     public Response serve(IHTTPSession session) {
         String uri = session.getUri();
-        Method method = session.getMethod();
-        Log.d(TAG, "Request: " + method + " " + uri);
-
         try {
-            if ("/".equals(uri) && Method.GET.equals(method)) return serveWebPage();
-            if ("/ip".equals(uri) && Method.GET.equals(method)) {
-                String ip = getLocalIpAddress();
-                return newFixedLengthResponse(Response.Status.OK, "text/plain", ip != null ? ip : "未知");
-            }
-            if ("/list".equals(uri) && Method.GET.equals(method)) {
-                Map<String, String> params = session.getParms();
-                String user = params.get("user");
-                if (user != null && !user.isEmpty() && userSessions.containsKey(user)) {
-                    userSessions.get(user).lastActive = System.currentTimeMillis();
-                }
-                return serveFileList(user);
-            }
-            if (uri.startsWith("/download/") && Method.GET.equals(method)) {
-                String fileName = uri.substring("/download/".length());
-                try {
-                    fileName = URLDecoder.decode(fileName, "UTF-8");
-                } catch (Exception e) {
-                    Log.w(TAG, "解码文件名失败", e);
-                }
-                return serveFileDownload(fileName);
-            }
-            if ("/upload".equals(uri) && Method.POST.equals(method)) {
-                return handleFileUpload(session);
-            }
-            if ("/pending".equals(uri) && Method.GET.equals(method)) {
-                return servePendingList();
-            }
-            if ("/confirm".equals(uri) && Method.POST.equals(method)) {
-                return handleConfirm(session);
-            }
-            if ("/reject".equals(uri) && Method.POST.equals(method)) {
-                return handleReject(session);
-            }
-            if ("/connect".equals(uri) && Method.GET.equals(method)) {
-                return handleConnect(session);
-            }
-            if ("/notify".equals(uri) && Method.GET.equals(method)) {
-                Map<String, String> params = session.getParms();
-                String userName = params.get("user");
-                if (userName != null && !userName.isEmpty() && userSessions.containsKey(userName)) {
-                    userSessions.get(userName).lastActive = System.currentTimeMillis();
-                }
-                return handleNotify(session);
-            }
-            if ("/users".equals(uri) && Method.GET.equals(method)) {
-                return handleUsers();
-            }
-            if ("/push".equals(uri) && Method.POST.equals(method)) {
-                return handlePush(session);
-            }
-            if ("/thumbnail".equals(uri) && Method.GET.equals(method)) {
-                return serveThumbnail(session);
-            }
-            if ("/pending_pushes".equals(uri) && Method.GET.equals(method)) {
-                Map<String, String> params = session.getParms();
-                String user = params.get("user");
-                if (user != null && !user.isEmpty() && userSessions.containsKey(user)) {
-                    userSessions.get(user).lastActive = System.currentTimeMillis();
-                }
-                return handlePendingPushes(session);
-            }
-            if ("/cancel_push".equals(uri) && Method.POST.equals(method)) {
-                return handleCancelPush(session);
-            }
-            if ("/outgoing_pushes".equals(uri) && Method.GET.equals(method)) {
-                return handleOutgoingPushes(session);
-            }
-            if ("/confirm_receive".equals(uri) && Method.POST.equals(method)) {
-                return handleConfirmReceive(session);
-            }
-            if ("/reject_receive".equals(uri) && Method.POST.equals(method)) {
-                return handleRejectReceive(session);
-            }
-            if ("/heartbeat".equals(uri) && Method.GET.equals(method)) {
-                return handleHeartbeat(session);
-            }
-            return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "404 Not Found");
+            return route(session, uri);
+        } catch (IllegalArgumentException e) {
+            return text(Status.BAD_REQUEST, String.valueOf(e.getMessage()));
         } catch (Exception e) {
-            e.printStackTrace();
-            return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "Server error: " + e.getMessage());
+            Log.e(TAG, "处理请求失败 " + uri, e);
+            return text(Status.INTERNAL_ERROR, "服务器内部错误：" + e.getMessage());
         }
     }
 
-    // ==================== 心跳 ====================
-    private Response handleHeartbeat(IHTTPSession session) {
-        Map<String, String> params = session.getParms();
-        String user = params.get("user");
-        if (user != null && userSessions.containsKey(user)) {
-            userSessions.get(user).lastActive = System.currentTimeMillis();
-            Log.d(TAG, "心跳更新: " + user);
+    private Response route(IHTTPSession session, String uri) throws Exception {
+        if (uri == null) return text(Status.NOT_FOUND, "404");
+        if ("/".equals(uri) || "/index.html".equals(uri)) return serveIndex();
+        if ("/favicon.ico".equals(uri)) return text(Status.NO_CONTENT, "");
+
+        if (!uri.startsWith("/api/")) {
+            return text(Status.NOT_FOUND, "404 Not Found");
         }
-        return newFixedLengthResponse(Response.Status.OK, "text/plain", "ok");
+        String action = uri.substring("/api/".length());
+        switch (action) {
+            case "hello":
+                return apiHello(session);
+            case "bye":
+                return apiBye(session);
+            case "rename":
+                return apiRename(session);
+            case "state":
+                return apiState(session);
+            case "upload/init":
+                return apiUploadInit(session);
+            case "upload/chunk":
+                return apiUploadChunk(session);
+            case "upload/cancel":
+                return apiUploadCancel(session);
+            case "send":
+                return apiSend(session);
+            case "download":
+                return apiDownload(session);
+            case "inbox/accept":
+                return apiInboxAccept(session);
+            case "inbox/reject":
+                return apiInboxReject(session);
+            case "outbox/cancel":
+                return apiOutboxCancel(session);
+            case "thumb":
+                return apiThumb(session);
+            default:
+                return text(Status.NOT_FOUND, "未知接口");
+        }
     }
 
-    // ==================== 私有文件列表 ====================
-    private Response serveFileList(String user) {
-        if (user != null && !user.isEmpty()) {
-            List<String> files = userReceivedFiles.get(user);
-            if (files == null) files = new ArrayList<>();
-            StringBuilder json = new StringBuilder("[");
-            for (int i = 0; i < files.size(); i++) {
-                String fname = files.get(i);
-                File f = new File(sharedDirectory, fname);
-                if (f.exists() && f.isFile()) {
-                    json.append("{\"name\":\"").append(escapeJson(fname)).append("\",\"size\":").append(f.length()).append("}");
-                    if (i < files.size() - 1) json.append(",");
+    // ==================== 页面 ====================
+
+    private Response serveIndex() {
+        try {
+            if (indexHtml == null) {
+                try (InputStream in = context.getAssets().open("index.html")) {
+                    byte[] buf = new byte[Math.max(8192, in.available())];
+                    int total = 0;
+                    int read;
+                    while ((read = in.read(buf, total, buf.length - total)) > 0) {
+                        total += read;
+                        if (total == buf.length) {
+                            byte[] bigger = new byte[buf.length * 2];
+                            System.arraycopy(buf, 0, bigger, 0, total);
+                            buf = bigger;
+                        }
+                    }
+                    byte[] exact = new byte[total];
+                    System.arraycopy(buf, 0, exact, 0, total);
+                    indexHtml = exact;
                 }
             }
-            json.append("]");
-            return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json.toString());
-        } else {
-            File[] files = sharedDirectory.listFiles();
-            List<Map<String, Object>> fileInfoList = new ArrayList<>();
-            if (files != null) {
-                for (File f : files) {
-                    if (f.isFile()) {
-                        Map<String, Object> info = new HashMap<>();
-                        info.put("name", f.getName());
-                        info.put("size", f.length());
-                        fileInfoList.add(info);
+            Response r = newFixedLengthResponse(Status.OK, "text/html; charset=utf-8",
+                    new ByteArrayInputStream(indexHtml), indexHtml.length);
+            r.addHeader("Cache-Control", "no-cache");
+            return r;
+        } catch (IOException e) {
+            return text(Status.INTERNAL_ERROR, "页面加载失败");
+        }
+    }
+
+    // ==================== 会话与状态 ====================
+
+    private Response apiHello(IHTTPSession session) throws Exception {
+        Map<String, String> p = session.getParms();
+        String sid = p.get("sid");
+        if (sid == null || sid.trim().isEmpty()) {
+            sid = java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        }
+        String ua = session.getHeaders().get("user-agent");
+        TransferCenter.Device device = center.touchWeb(sid, ua, clientIp(session));
+        JSONObject o = new JSONObject();
+        o.put("sid", sid);
+        o.put("name", device == null ? "网页设备" : device.name);
+        o.put("server", "阿俊快传");
+        o.put("app", false);
+        return json(o);
+    }
+
+    private Response apiState(IHTTPSession session) throws Exception {
+        String sid = session.getParms().get("sid");
+        TransferCenter.Device me = center.touchWeb(sid, session.getHeaders().get("user-agent"),
+                clientIp(session));
+        center.touchApp();
+        center.prune();
+
+        JSONObject o = new JSONObject();
+        o.put("sid", sid == null ? "" : sid);
+        o.put("name", me == null ? "" : me.name);
+        o.put("time", System.currentTimeMillis());
+
+        JSONArray devices = new JSONArray();
+        for (TransferCenter.Device d : center.devices()) {
+            JSONObject j = new JSONObject();
+            j.put("id", d.id);
+            j.put("name", d.name);
+            j.put("kind", d.kind);
+            j.put("self", d.id.equals(sid));
+            j.put("model", d.model == null ? "" : d.model);
+            j.put("ip", displayIp(d));
+            devices.put(j);
+        }
+        o.put("devices", devices);
+
+        JSONArray inbox = new JSONArray();
+        if (sid != null) {
+            for (TransferCenter.Transfer t : center.inboxFor(sid)) {
+                JSONObject j = itemJson(t);
+                j.put("from", t.fromName);
+                j.put("accepted", t.accepted);
+                inbox.put(j);
+            }
+        }
+        o.put("inbox", inbox);
+
+        JSONArray outbox = new JSONArray();
+        if (sid != null) {
+            for (TransferCenter.Transfer t : center.outboxFor(sid)) {
+                JSONObject j = itemJson(t);
+                j.put("to", t.toName);
+                j.put("state", t.delivered ? "delivered" : (t.progress > 0 ? "sending" : "waiting"));
+                outbox.put(j);
+            }
+        }
+        o.put("outbox", outbox);
+
+        JSONArray files = new JSONArray();
+        if (sid != null) {
+            for (TransferCenter.Transfer t : center.deliveredFor(sid)) {
+                files.put(itemJson(t));
+            }
+        }
+        o.put("files", files);
+        return json(o);
+    }
+
+    /** 网页退出时立即注销设备，比等 65 秒心跳超时体验好得多。 */
+    private Response apiBye(IHTTPSession session) throws Exception {
+        String sid = session.getParms().get("sid");
+        if (sid != null) center.removeDeviceSoon(sid);
+        return json(new JSONObject().put("ok", true));
+    }
+
+    /** 网页端给自己改名。 */
+    private Response apiRename(IHTTPSession session) throws Exception {
+        String sid = session.getParms().get("sid");
+        String name = session.getParms().get("name");
+        if (sid == null || name == null) {
+            return errorJson(Status.BAD_REQUEST, "参数不完整");
+        }
+        String trimmed = name.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 24) {
+            return errorJson(Status.BAD_REQUEST, "名称需要 1-24 个字符");
+        }
+        center.touchWeb(sid, session.getHeaders().get("user-agent"), clientIp(session));
+        center.renameDevice(sid, trimmed);
+        TransferCenter.Device d = center.device(sid);
+        JSONObject o = new JSONObject();
+        o.put("ok", true);
+        o.put("name", d == null ? trimmed : d.name);
+        return json(o);
+    }
+
+    private String displayIp(TransferCenter.Device d) {
+        if (TransferCenter.APP_ID.equals(d.id)) {
+            String ip = NetUtils.bestLanIp();
+            return ip == null ? "" : ip;
+        }
+        return d.ip == null ? "" : d.ip;
+    }
+
+    private JSONObject itemJson(TransferCenter.Transfer t) throws Exception {
+        JSONObject j = new JSONObject();
+        j.put("id", t.id);
+        j.put("name", t.name);
+        j.put("size", t.size);
+        j.put("mime", t.mime);
+        j.put("image", t.isImage());
+        j.put("progress", t.percent());
+        j.put("delivered", t.delivered);
+        return j;
+    }
+
+    // ==================== 分片上传 ====================
+
+    private Response apiUploadInit(IHTTPSession session) throws Exception {
+        JSONObject body = new JSONObject(readBody(session, MAX_JSON_BODY));
+        String sid = body.optString("sid", "");
+        String name = StorageHelper.sanitate(body.optString("name", ""));
+        long size = body.optLong("size", -1);
+        if (sid.isEmpty() || name.isEmpty() || size < 0) {
+            return text(Status.BAD_REQUEST, "参数不完整");
+        }
+        center.touchWeb(sid, session.getHeaders().get("user-agent"), clientIp(session));
+        cleanupStaleUploads();
+
+        String key = md5(sid + "|" + name + "|" + size);
+        Upload up = uploads.get(key);
+        if (up == null) {
+            up = new Upload();
+            up.id = key;
+            up.name = name;
+            up.size = size;
+            up.sid = sid;
+            up.mime = MimeTypes.of(name);
+            up.part = new File(center.stagingDir(), "up_" + key + ".part");
+            uploads.put(key, up);
+        }
+        synchronized (up) {
+            up.lastActive = System.currentTimeMillis();
+            if (up.part.length() > size) {
+                // 残留数据比目标文件还大，说明上一次写入异常，直接重来
+                up.part.delete();
+            }
+        }
+        long offset = up.part.length();
+        JSONObject o = new JSONObject();
+        o.put("uploadId", up.id);
+        o.put("offset", offset);
+        o.put("chunkSize", CHUNK_SIZE);
+        o.put("done", offset >= size);
+        return json(o);
+    }
+
+    private Response apiUploadChunk(IHTTPSession session) throws Exception {
+        Map<String, String> p = session.getParms();
+        String uploadId = p.get("uploadId");
+        long offset = parseLong(p.get("offset"), -1);
+        Upload up = uploadId == null ? null : uploads.get(uploadId);
+        if (up == null) {
+            drain(session);
+            return errorJson(Status.NOT_FOUND, "上传会话已失效，请重新选择文件");
+        }
+        long contentLength = contentLength(session);
+        if (contentLength < 0 || offset < 0) {
+            drain(session);
+            return errorJson(Status.BAD_REQUEST, "参数不完整");
+        }
+
+        synchronized (up) {
+            up.lastActive = System.currentTimeMillis();
+            long current = up.part.length();
+            if (offset != current) {
+                // 服务端已有进度和客户端不一致，告诉客户端应该从哪继续
+                drain(session);
+                JSONObject o = new JSONObject();
+                o.put("offset", current);
+                o.put("error", "offset mismatch");
+                return json(Status.CONFLICT, o);
+            }
+            if (current + contentLength > up.size) {
+                drain(session);
+                return errorJson(Status.BAD_REQUEST, "数据超出文件大小");
+            }
+            RandomAccessFile raf = null;
+            try {
+                raf = new RandomAccessFile(up.part, "rw");
+                raf.seek(current);
+                InputStream in = session.getInputStream();
+                byte[] buf = new byte[256 * 1024];
+                long remaining = contentLength;
+                while (remaining > 0) {
+                    int want = (int) Math.min(buf.length, remaining);
+                    int read = in.read(buf, 0, want);
+                    if (read < 0) break;
+                    raf.write(buf, 0, read);
+                    remaining -= read;
+                }
+            } catch (IOException e) {
+                Log.w(TAG, "分片写入中断：" + e.getMessage());
+            } finally {
+                if (raf != null) {
+                    try {
+                        raf.close();
+                    } catch (IOException ignored) {
                     }
                 }
             }
-            StringBuilder json = new StringBuilder("[");
-            for (int i = 0; i < fileInfoList.size(); i++) {
-                Map<String, Object> map = fileInfoList.get(i);
-                json.append("{\"name\":\"").append(escapeJson(map.get("name").toString()))
-                        .append("\",\"size\":").append(map.get("size")).append("}");
-                if (i < fileInfoList.size() - 1) json.append(",");
-            }
-            json.append("]");
-            return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json.toString());
+            JSONObject o = new JSONObject();
+            o.put("offset", up.part.length());
+            return json(o);
         }
     }
 
-    // ==================== 文件下载 ====================
-    private Response serveFileDownload(String fileName) {
-        File file = new File(sharedDirectory, fileName);
-        if (file.exists() && file.isFile()) {
-            try {
-                FileInputStream fis = new FileInputStream(file);
-                return newFixedLengthResponse(Response.Status.OK, "application/octet-stream", fis, file.length());
-            } catch (IOException e) {
-                e.printStackTrace();
-                return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "读取文件失败");
+    /** 清理长时间没有进展的上传会话，避免中断的上传把暂存空间占满。 */
+    private void cleanupStaleUploads() {
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, Upload> entry : uploads.entrySet()) {
+            Upload up = entry.getValue();
+            if (now - up.lastActive > 3 * 60 * 60 * 1000L) {
+                uploads.remove(entry.getKey());
+                synchronized (up) {
+                    up.part.delete();
+                }
             }
-        } else {
-            return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "文件不存在");
         }
+    }
+
+    private Response apiUploadCancel(IHTTPSession session) throws Exception {        String uploadId = session.getParms().get("uploadId");
+        Upload up = uploadId == null ? null : uploads.remove(uploadId);
+        if (up != null) {
+            synchronized (up) {
+                up.part.delete();
+            }
+        }
+        return json(new JSONObject().put("ok", true));
+    }
+
+    private Response apiSend(IHTTPSession session) throws Exception {
+        JSONObject body = new JSONObject(readBody(session, MAX_JSON_BODY));
+        String sid = body.optString("sid", "");
+        String uploadId = body.optString("uploadId", "");
+        Upload up = uploads.get(uploadId);
+        if (sid.isEmpty() || up == null) {
+            return errorJson(Status.BAD_REQUEST, "上传信息不存在");
+        }
+        TransferCenter.Device from = center.device(sid);
+        if (from == null) {
+            return errorJson(Status.BAD_REQUEST, "会话已过期，请刷新页面");
+        }
+
+        long length;
+        synchronized (up) {
+            length = up.part.length();
+        }
+        if (length != up.size) {
+            return errorJson(Status.BAD_REQUEST, "文件尚未上传完成");
+        }
+
+        List<String> targets = new ArrayList<>();
+        JSONArray array = body.optJSONArray("targets");
+        if (array != null) {
+            for (int i = 0; i < array.length(); i++) {
+                String id = array.optString(i, "");
+                if (!id.isEmpty() && !id.equals(sid) && center.device(id) != null) targets.add(id);
+            }
+        }
+        if (targets.isEmpty()) {
+            return errorJson(Status.BAD_REQUEST, "没有可用的目标设备");
+        }
+
+        File blob = new File(center.stagingDir(), "blob_" + up.id + "_" + System.nanoTime());
+        synchronized (up) {
+            if (blob.exists()) blob.delete();
+            if (!up.part.renameTo(blob)) {
+                copyFile(up.part, blob);
+                up.part.delete();
+            }
+            uploads.remove(uploadId);
+        }
+
+        int count = center.publish(blob, up.name, up.mime, from.id, from.name, targets);
+        JSONObject o = new JSONObject();
+        o.put("ok", count > 0);
+        o.put("count", count);
+        return json(o);
+    }
+
+    // ==================== 下载（支持 Range 断点续传） ====================
+
+    private Response apiDownload(IHTTPSession session) throws Exception {
+        String id = session.getParms().get("id");
+        TransferCenter.Transfer t = center.find(id);
+        if (t == null || t.file == null || !t.file.exists()) {
+            return text(Status.NOT_FOUND, "文件不存在或已被清理");
+        }
+        File file = t.file;
+        long total = file.length();
+        if (total == 0) {
+            Response empty = newFixedLengthResponse(Status.OK, t.mime,
+                    new ByteArrayInputStream(new byte[0]), 0);
+            empty.addHeader("Content-Disposition", contentDisposition(t.name));
+            return empty;
+        }
+
+        long start = 0;
+        long end = total - 1;
+        boolean partial = false;
+        String range = session.getHeaders().get("range");
+        if (range != null && range.startsWith("bytes=")) {
+            String spec = range.substring(6).trim();
+            int comma = spec.indexOf(',');
+            if (comma > 0) spec = spec.substring(0, comma);
+            int dash = spec.indexOf('-');
+            if (dash >= 0) {
+                try {
+                    String s = spec.substring(0, dash).trim();
+                    String e = spec.substring(dash + 1).trim();
+                    if (s.isEmpty()) {
+                        // bytes=-500 表示最后 500 字节
+                        long suffix = Long.parseLong(e);
+                        start = Math.max(0, total - suffix);
+                    } else {
+                        start = Long.parseLong(s);
+                        if (!e.isEmpty()) end = Math.min(total - 1, Long.parseLong(e));
+                    }
+                    if (start > end || start >= total) {
+                        Response r = text(Status.RANGE_NOT_SATISFIABLE, "范围无效");
+                        r.addHeader("Content-Range", "bytes */" + total);
+                        return r;
+                    }
+                    partial = true;
+                } catch (NumberFormatException ignored) {
+                    start = 0;
+                    end = total - 1;
+                    partial = false;
+                }
+            }
+        }
+
+        long length = end - start + 1;
+        InputStream stream = new FileSliceStream(file, start, length, center, t);
+        Response r = newFixedLengthResponse(partial ? Status.PARTIAL_CONTENT : Status.OK, t.mime, stream, length);
+        r.addHeader("Accept-Ranges", "bytes");
+        if (partial) {
+            r.addHeader("Content-Range", "bytes " + start + "-" + end + "/" + total);
+        }
+        r.addHeader("Content-Disposition", contentDisposition(t.name));
+        r.addHeader("Cache-Control", "no-store");
+        return r;
+    }
+
+    /** 从文件指定位置读取固定长度的流，读完自动回写进度。 */
+    private static class FileSliceStream extends InputStream {
+        private final RandomAccessFile raf;
+        private final TransferCenter center;
+        private final TransferCenter.Transfer transfer;
+        private final long endOffset;
+        private long remaining;
+        private boolean finished;
+
+        FileSliceStream(File file, long start, long length, TransferCenter center, TransferCenter.Transfer t)
+                throws IOException {
+            this.raf = new RandomAccessFile(file, "r");
+            this.raf.seek(start);
+            this.remaining = length;
+            this.endOffset = start + length;
+            this.center = center;
+            this.transfer = t;
+        }
+
+        @Override
+        public int read() throws IOException {
+            byte[] one = new byte[1];
+            int n = read(one, 0, 1);
+            return n <= 0 ? -1 : (one[0] & 0xff);
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (remaining <= 0) {
+                finish();
+                return -1;
+            }
+            int read = raf.read(b, off, (int) Math.min(len, remaining));
+            if (read < 0) {
+                finish();
+                return -1;
+            }
+            remaining -= read;
+            if (remaining <= 0) finish();
+            return read;
+        }
+
+        private void finish() {
+            if (finished) return;
+            finished = true;
+            try {
+                raf.close();
+            } catch (IOException ignored) {
+            }
+            center.onBytesSent(transfer, endOffset);
+        }
+
+        @Override
+        public void close() throws IOException {
+            finish();
+            super.close();
+        }
+    }
+
+    private String contentDisposition(String fileName) {
+        String ascii = fileName.replaceAll("[^\\x20-\\x7e]", "_").replace("\"", "_");
+        String encoded;
+        try {
+            encoded = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20");
+        } catch (Exception e) {
+            encoded = ascii;
+        }
+        return "attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + encoded;
+    }
+
+    // ==================== 接收 / 拒绝 / 撤销 ====================
+
+    private Response apiInboxAccept(IHTTPSession session) throws Exception {
+        String sid = session.getParms().get("sid");
+        TransferCenter.Transfer t = center.find(session.getParms().get("id"));
+        if (t == null) return errorJson(Status.NOT_FOUND, "文件已不存在");
+        if (!t.toId.equals(sid) && !TransferCenter.APP_ID.equals(sid)) {
+            return errorJson(Status.FORBIDDEN, "无权操作");
+        }
+        t.accepted = true;
+        center.notifyChanged();
+        return json(new JSONObject().put("ok", true));
+    }
+
+    private Response apiInboxReject(IHTTPSession session) throws Exception {
+        String sid = session.getParms().get("sid");
+        TransferCenter.Transfer t = center.find(session.getParms().get("id"));
+        if (t == null) return errorJson(Status.NOT_FOUND, "文件已不存在");
+        if (!t.toId.equals(sid) && !TransferCenter.APP_ID.equals(sid)) {
+            return errorJson(Status.FORBIDDEN, "无权操作");
+        }
+        center.reject(t);
+        return json(new JSONObject().put("ok", true));
+    }
+
+    private Response apiOutboxCancel(IHTTPSession session) throws Exception {
+        String sid = session.getParms().get("sid");
+        TransferCenter.Transfer t = center.find(session.getParms().get("id"));
+        if (t == null) return errorJson(Status.NOT_FOUND, "文件已不存在");
+        if (!t.fromId.equals(sid) && !TransferCenter.APP_ID.equals(sid)) {
+            return errorJson(Status.FORBIDDEN, "无权操作");
+        }
+        center.cancel(t);
+        return json(new JSONObject().put("ok", true));
     }
 
     // ==================== 缩略图 ====================
-    private Response serveThumbnail(IHTTPSession session) {
-        Map<String, String> params = session.getParms();
-        String fileName = params.get("file");
-        boolean full = "true".equals(params.get("full"));
-        if (fileName == null) {
-            return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "缺少文件名");
+
+    private Response apiThumb(IHTTPSession session) throws Exception {
+        String id = session.getParms().get("id");
+        TransferCenter.Transfer t = center.find(id);
+        if (t == null || t.file == null || !t.file.exists()) {
+            return text(Status.NOT_FOUND, "文件不存在");
         }
-        try {
-            fileName = URLDecoder.decode(fileName, "UTF-8");
-        } catch (Exception e) {
-            Log.w(TAG, "解码缩略图文件名失败", e);
-        }
-        File file = new File(sharedDirectory, fileName);
-        if (!file.exists() || !file.isFile()) {
-            return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "文件不存在");
-        }
-        String lower = fileName.toLowerCase();
-        boolean isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
-                lower.endsWith(".png") || lower.endsWith(".gif") ||
-                lower.endsWith(".bmp") || lower.endsWith(".webp");
-        if (!isImage) {
-            return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "不是图片文件");
-        }
-        try {
-            if (full) {
-                FileInputStream fis = new FileInputStream(file);
-                return newFixedLengthResponse(Response.Status.OK, "image/jpeg", fis, file.length());
-            } else {
-                Bitmap bitmap = BitmapFactory.decodeFile(file.getAbsolutePath());
-                if (bitmap == null) {
-                    return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "无法解码图片");
-                }
-                Bitmap thumb = Bitmap.createScaledBitmap(bitmap, 200, 200, true);
-                ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                thumb.compress(Bitmap.CompressFormat.JPEG, 80, baos);
-                byte[] imageData = baos.toByteArray();
-                return newFixedLengthResponse(Response.Status.OK, "image/jpeg",
-                        new ByteArrayInputStream(imageData), imageData.length);
+        if (!t.isImage()) return text(Status.NOT_FOUND, "不是图片");
+        int width = (int) parseLong(session.getParms().get("w"), 320);
+        width = Math.max(64, Math.min(1600, width));
+
+        File cache = new File(thumbDir, t.id + "_" + width + ".jpg");
+        if (!cache.exists() || cache.length() == 0) {
+            if (!makeThumb(t.file, cache, width)) {
+                return text(Status.INTERNAL_ERROR, "图片解析失败");
             }
-        } catch (Exception e) {
-            e.printStackTrace();
-            return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "处理图片失败");
+        }
+        try (InputStream in = new FileInputStream(cache)) {
+            Response r = newFixedLengthResponse(Status.OK, "image/jpeg", in, cache.length());
+            r.addHeader("Cache-Control", "public, max-age=3600");
+            return r;
         }
     }
 
-    // ==================== 用户连接 ====================
-    private Response handleConnect(IHTTPSession session) {
-        String ip = session.getHeaders().get("x-forwarded-for");
+    private boolean makeThumb(File src, File out, int targetWidth) {
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(src.getAbsolutePath(), bounds);
+            if (bounds.outWidth <= 0) return false;
+
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            int sample = 1;
+            while (bounds.outWidth / (sample * 2) >= targetWidth * 2) sample *= 2;
+            opts.inSampleSize = sample;
+
+            Bitmap bitmap = BitmapFactory.decodeFile(src.getAbsolutePath(), opts);
+            if (bitmap == null) return false;
+
+            int w = bitmap.getWidth();
+            int h = bitmap.getHeight();
+            if (w > targetWidth) {
+                int nh = Math.max(1, h * targetWidth / w);
+                Bitmap scaled = Bitmap.createScaledBitmap(bitmap, targetWidth, nh, true);
+                if (scaled != bitmap) bitmap.recycle();
+                bitmap = scaled;
+            }
+            try (OutputStream os = new FileOutputStream(out)) {
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 82, os);
+            }
+            bitmap.recycle();
+            return true;
+        } catch (Throwable e) {
+            Log.w(TAG, "缩略图生成失败", e);
+            return false;
+        }
+    }
+
+    // ==================== 工具 ====================
+
+    private String clientIp(IHTTPSession session) {
+        String ip = session.getRemoteIpAddress();
         if (ip == null) ip = session.getHeaders().get("remote-addr");
-        if (ip == null) ip = getLocalIpAddress();
-        String userName = "游客_" + UUID.randomUUID().toString().substring(0, 6).toUpperCase();
-        UserSession us = new UserSession();
-        us.userName = userName;
-        us.ip = ip;
-        us.lastActive = System.currentTimeMillis();
-        userSessions.put(userName, us);
-        JSONObject json = new JSONObject();
-        try { json.put("userName", userName); } catch (JSONException e) {}
-        return newFixedLengthResponse(Response.Status.OK, "application/json", json.toString());
+        return ip == null ? "" : ip;
     }
 
-    // ==================== 在线用户列表 ====================
-    private Response handleUsers() {
-        long now = System.currentTimeMillis();
-        userSessions.entrySet().removeIf(e ->
-                !"手机".equals(e.getKey()) && now - e.getValue().lastActive > 30000
-        );
-        List<String> names = new ArrayList<>(userSessions.keySet());
-        StringBuilder sb = new StringBuilder("[");
-        for (String name : names) {
-            sb.append("\"").append(escapeJson(name)).append("\",");
-        }
-        if (sb.length() > 1) sb.deleteCharAt(sb.length() - 1);
-        sb.append("]");
-        return newFixedLengthResponse(Response.Status.OK, "application/json", sb.toString());
-    }
-
-    // ==================== 解码工具 ====================
-    private String decodeParam(String value) {
-        if (value == null) return null;
+    /**
+     * 读走并丢弃请求体。
+     * 出错提前返回时如果不把 body 读完，keep-alive 的残留数据会被当成下一个请求，
+     * 表现为「传着传着就乱了」。
+     */
+    private void drain(IHTTPSession session) {
+        long length = contentLength(session);
+        if (length <= 0) return;
+        long remaining = Math.min(length, 16L * 1024 * 1024);
         try {
-            return URLDecoder.decode(value, "UTF-8");
+            InputStream in = session.getInputStream();
+            byte[] buf = new byte[64 * 1024];
+            while (remaining > 0) {
+                int read = in.read(buf, 0, (int) Math.min(buf.length, remaining));
+                if (read < 0) break;
+                remaining -= read;
+            }
+        } catch (IOException ignored) {
+        }
+    }
+
+    private long contentLength(IHTTPSession session) {        String value = session.getHeaders().get("content-length");
+        if (value == null) return -1;
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private String readBody(IHTTPSession session, int max) throws IOException {
+        long length = contentLength(session);
+        if (length <= 0) return "{}";
+        if (length > max) {
+            drain(session);
+            throw new IllegalArgumentException("请求内容过大");
+        }
+        int size = (int) length;
+        byte[] buf = new byte[size];
+        InputStream in = session.getInputStream();
+        int offset = 0;
+        while (offset < size) {
+            int read = in.read(buf, offset, size - offset);
+            if (read < 0) break;
+            offset += read;
+        }
+        return new String(buf, 0, offset, StandardCharsets.UTF_8);
+    }
+
+    private static long parseLong(String value, long def) {
+        if (value == null) return def;
+        try {
+            return Long.parseLong(value.trim());
         } catch (Exception e) {
-            Log.w(TAG, "解码失败，使用原值", e);
-            return value;
+            return def;
         }
     }
 
-    // ==================== 网页端 -> App 上传（待确认） ====================
-    private Response handleFileUpload(IHTTPSession session) {
+    private Response json(JSONObject o) {
+        return json(Status.OK, o);
+    }
+
+    private Response json(Status status, JSONObject o) {
+        byte[] bytes = o.toString().getBytes(StandardCharsets.UTF_8);
+        Response r = newFixedLengthResponse(status, "application/json; charset=utf-8",
+                new ByteArrayInputStream(bytes), bytes.length);
+        r.addHeader("Cache-Control", "no-store");
+        return r;
+    }
+
+    private Response errorJson(Status status, String message) {
         try {
-            Map<String, String> files = new HashMap<>();
-            session.parseBody(files);
-            Map<String, List<String>> params = session.getParameters();
-
-            String originalName = params.get("originalName") != null ? params.get("originalName").get(0) : null;
-            originalName = decodeParam(originalName);
-            if (originalName == null || originalName.isEmpty()) {
-                originalName = getFileNameFromHeaders(session);
-            }
-            if (originalName == null || originalName.isEmpty()) {
-                originalName = "file_" + System.currentTimeMillis() + ".bin";
-            }
-
-            String tempFilePath = null;
-            for (String value : files.values()) {
-                if (value != null && new File(value).exists()) {
-                    tempFilePath = value;
-                    break;
-                }
-            }
-            if (tempFilePath == null) {
-                return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "没有文件数据");
-            }
-            File tempFile = new File(tempFilePath);
-
-            String id = UUID.randomUUID().toString();
-            File destTemp = new File(tempDirectory, id + ".tmp");
-            if (!tempFile.renameTo(destTemp)) {
-                copyFile(tempFile, destTemp);
-                tempFile.delete();
-            }
-
-            PendingInfo info = new PendingInfo();
-            info.id = id;
-            info.originalName = originalName;
-            info.fileSize = tempFile.length();
-            info.tempFile = destTemp;
-            pendingMap.put(id, info);
-
-            return newFixedLengthResponse(Response.Status.OK, "text/plain", "文件已接收，等待确认");
+            JSONObject o = new JSONObject();
+            o.put("ok", false);
+            o.put("error", message);
+            return json(status, o);
         } catch (Exception e) {
-            e.printStackTrace();
-            return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "上传失败: " + e.getMessage());
+            return text(status, message);
         }
     }
 
-    // ==================== App 待确认列表 ====================
-    private Response servePendingList() {
-        List<Map<String, Object>> list = new ArrayList<>();
-        for (PendingInfo info : pendingMap.values()) {
-            Map<String, Object> item = new HashMap<>();
-            item.put("id", info.id);
-            item.put("fileName", info.originalName);
-            item.put("fileSize", info.fileSize);
-            item.put("tempPath", info.tempFile.getAbsolutePath());
-            list.add(item);
-        }
-        StringBuilder json = new StringBuilder("[");
-        for (int i = 0; i < list.size(); i++) {
-            Map<String, Object> map = list.get(i);
-            json.append("{\"id\":\"").append(map.get("id"))
-                    .append("\",\"fileName\":\"").append(escapeJson(map.get("fileName").toString()))
-                    .append("\",\"fileSize\":").append(map.get("fileSize"))
-                    .append(",\"tempPath\":\"").append(map.get("tempPath")).append("\"}");
-            if (i < list.size() - 1) json.append(",");
-        }
-        json.append("]");
-        return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json.toString());
+    private Response text(Status status, String body) {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        Response r = newFixedLengthResponse(status, "text/plain; charset=utf-8",
+                new ByteArrayInputStream(bytes), bytes.length);
+        r.addHeader("Cache-Control", "no-store");
+        return r;
     }
 
-    // ==================== App 确认接收（upload） ====================
-    private Response handleConfirm(IHTTPSession session) {
-        Map<String, String> params = session.getParms();
-        String id = params.get("id");
-        if (id == null || !pendingMap.containsKey(id)) {
-            return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "无效的ID");
-        }
-        PendingInfo info = pendingMap.remove(id);
-        File destFile = new File(sharedDirectory, info.originalName);
-        int counter = 1;
-        String baseName = info.originalName;
-        String extension = "";
-        int dotIndex = info.originalName.lastIndexOf('.');
-        if (dotIndex != -1) {
-            baseName = info.originalName.substring(0, dotIndex);
-            extension = info.originalName.substring(dotIndex);
-        }
-        while (destFile.exists()) {
-            String newName = baseName + " (" + counter + ")" + extension;
-            destFile = new File(sharedDirectory, newName);
-            counter++;
-        }
+    private static String md5(String input) {
         try {
-            copyFile(info.tempFile, destFile);
-            info.tempFile.delete();
-
-            String record = "接收: " + info.originalName + " (" + (info.fileSize / 1024) + " KB) " +
-                    new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(new Date());
-            MainActivity.addHistory(context, record);
-
-            sendProgressBroadcast(info.originalName, 100, destFile.getAbsolutePath());
-            return newFixedLengthResponse(Response.Status.OK, "text/plain", "确认成功");
-        } catch (IOException e) {
-            e.printStackTrace();
-            return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "移动文件失败");
-        }
-    }
-
-    // ==================== App 拒绝接收（upload） ====================
-    private Response handleReject(IHTTPSession session) {
-        Map<String, String> params = session.getParms();
-        String id = params.get("id");
-        if (id == null || !pendingMap.containsKey(id)) {
-            return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "无效的ID");
-        }
-        PendingInfo info = pendingMap.remove(id);
-        if (info.tempFile.exists()) {
-            info.tempFile.delete();
-        }
-        return newFixedLengthResponse(Response.Status.OK, "text/plain", "已拒绝");
-    }
-
-    // ==================== App -> 网页端 推送 ====================
-    private Response handlePush(IHTTPSession session) {
-        Log.d(TAG, "handlePush 开始");
-        try {
-            Map<String, String> files = new HashMap<>();
-            session.parseBody(files);
-            Map<String, List<String>> params = session.getParameters();
-    
-            // 获取并解码参数
-            String targetUser = params.get("target") != null ? params.get("target").get(0) : null;
-            targetUser = decodeParam(targetUser);
-            if (targetUser == null || targetUser.isEmpty()) {
-                Log.e(TAG, "目标用户为空");
-                return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "目标用户缺失");
-            }
-            String sender = params.get("sender") != null ? params.get("sender").get(0) : null;
-            sender = decodeParam(sender);
-            if (sender == null || sender.isEmpty()) {
-                sender = "手机";
-            }
-            String originalName = params.get("originalName") != null ? params.get("originalName").get(0) : null;
-            originalName = decodeParam(originalName);
-            if (originalName == null || originalName.isEmpty()) {
-                originalName = getFileNameFromHeaders(session);
-            }
-            if (originalName == null || originalName.isEmpty()) {
-                originalName = "file_" + System.currentTimeMillis() + ".bin";
-            }
-    
-            // 获取 NanoHTTPD 临时文件
-            String tempFilePath = null;
-            for (String value : files.values()) {
-                if (value != null && new File(value).exists()) {
-                    tempFilePath = value;
-                    break;
-                }
-            }
-            if (tempFilePath == null) {
-                return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "没有文件数据");
-            }
-            File tempFile = new File(tempFilePath);
-            long fileSize = tempFile.length();
-    
-            // 确保 tempDirectory 存在
-            if (!tempDirectory.exists()) {
-                boolean created = tempDirectory.mkdirs();
-                if (!created) {
-                    Log.e(TAG, "无法创建临时目录: " + tempDirectory.getAbsolutePath());
-                    return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "服务器内部错误");
-                }
-            }
-    
-            // 将临时文件复制到我们自己的 tempDirectory
-            String id = UUID.randomUUID().toString();
-            File destTemp = new File(tempDirectory, id + ".tmp");
-            try {
-                copyFile(tempFile, destTemp);
-            } catch (IOException e) {
-                Log.e(TAG, "复制临时文件失败", e);
-                return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "处理文件失败");
-            }
-            // 删除 NanoHTTPD 原始临时文件
-            tempFile.delete();
-    
-            // 创建推送记录
-            PendingPush push = new PendingPush();
-            push.fileName = originalName;
-            push.fileSize = fileSize;
-            push.downloadUrl = "/download/" + originalName;
-            push.sender = sender;
-            push.targetUser = targetUser;
-            push.tempFile = destTemp;
-    
-            pendingPushes.computeIfAbsent(targetUser, k -> new ArrayList<>()).add(push);
-            outgoingPushes.computeIfAbsent(sender, k -> new ArrayList<>()).add(push);
-    
-            String record = "发送: " + originalName + " (" + (fileSize / 1024) + " KB) 给 " + targetUser +
-                    " " + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(new Date());
-            MainActivity.addHistory(context, record);
-    
-            Log.d(TAG, "handlePush 成功，发送方=" + sender + "，接收方=" + targetUser + "，文件=" + originalName);
-            return newFixedLengthResponse(Response.Status.OK, "text/plain", "推送成功");
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
+            byte[] digest = md.digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : digest) sb.append(String.format(Locale.ROOT, "%02x", b));
+            return sb.toString();
         } catch (Exception e) {
-            Log.e(TAG, "handlePush 异常", e);
-            return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "推送失败: " + e.getMessage());
+            return Integer.toHexString(input.hashCode());
         }
     }
 
-    // ==================== 网页端轮询待推送 ====================
-    private Response handleNotify(IHTTPSession session) {
-        Map<String, String> params = session.getParms();
-        String userName = params.get("user");
-        if (userName == null) {
-            return newFixedLengthResponse(Response.Status.OK, "application/json", "[]");
-        }
-        if (!pendingPushes.containsKey(userName)) {
-            return newFixedLengthResponse(Response.Status.OK, "application/json", "[]");
-        }
-        List<PendingPush> list = pendingPushes.get(userName);
-        JSONArray arr = new JSONArray();
-        for (PendingPush p : list) {
-            JSONObject obj = new JSONObject();
-            try {
-                obj.put("fileName", p.fileName);
-                obj.put("fileSize", p.fileSize);
-                obj.put("downloadUrl", p.downloadUrl);
-            } catch (JSONException e) {}
-            arr.put(obj);
-        }
-        return newFixedLengthResponse(Response.Status.OK, "application/json", arr.toString());
-    }
-
-    // ==================== 网页端确认接收推送 ====================
-    private Response handleConfirmReceive(IHTTPSession session) {
-    Map<String, String> params = session.getParms();
-    String userNameParam = params.get("user");
-    String fileNameParam = params.get("fileName");
-    if (userNameParam == null || fileNameParam == null) {
-        return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "参数缺失");
-    }
-    // 解码
-    String userName = userNameParam;
-    String fileName = fileNameParam;
-    try {
-        userName = URLDecoder.decode(userNameParam, "UTF-8");
-        fileName = URLDecoder.decode(fileNameParam, "UTF-8");
-    } catch (Exception e) {
-        Log.w(TAG, "解码失败，使用原值", e);
-    }
-
-    // 创建 final 副本用于 lambda
-    final String finalFileName = fileName;
-    final String finalUserName = userName;
-
-    Log.d(TAG, "handleConfirmReceive: userName=" + userName + ", fileName=" + fileName);
-
-    if (!pendingPushes.containsKey(userName)) {
-        Log.w(TAG, "该用户无待推送文件");
-        return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "该用户无待推送文件");
-    }
-    List<PendingPush> list = pendingPushes.get(userName);
-    PendingPush removedPush = null;
-    for (PendingPush p : list) {
-        if (p.fileName.equals(fileName)) {
-            removedPush = p;
-            break;
-        }
-    }
-    if (removedPush == null) {
-        Log.w(TAG, "文件不存在: " + fileName);
-        return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "文件不存在");
-    }
-    list.remove(removedPush);
-    if (list.isEmpty()) {
-        pendingPushes.remove(userName);
-    }
-
-    // 移动临时文件到共享目录
-    File tempFile = removedPush.tempFile;
-    if (tempFile == null || !tempFile.exists()) {
-        Log.e(TAG, "临时文件丢失: " + (tempFile == null ? "null" : tempFile.getAbsolutePath()));
-        return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "临时文件丢失");
-    }
-    File destFile = new File(sharedDirectory, fileName);
-    int counter = 1;
-    while (destFile.exists()) {
-        String base = fileName;
-        String ext = "";
-        int dot = fileName.lastIndexOf('.');
-        if (dot != -1) {
-            base = fileName.substring(0, dot);
-            ext = fileName.substring(dot);
-        }
-        destFile = new File(sharedDirectory, base + " (" + counter + ")" + ext);
-        counter++;
-    }
-    try {
-        copyFile(tempFile, destFile);
-        tempFile.delete();
-        Log.d(TAG, "文件已保存到: " + destFile.getAbsolutePath());
-    } catch (IOException e) {
-        Log.e(TAG, "移动文件失败", e);
-        return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "移动文件失败");
-    }
-
-    // 从发送方的 outgoingPushes 中移除
-    String sender = removedPush.sender;
-    if (sender != null && outgoingPushes.containsKey(sender)) {
-        List<PendingPush> senderList = outgoingPushes.get(sender);
-        // 使用 final 变量
-        boolean removed = senderList.removeIf(p -> p.fileName.equals(finalFileName) && p.targetUser != null && p.targetUser.equals(finalUserName));
-        if (removed) {
-            Log.d(TAG, "从 outgoingPushes 中移除文件: " + fileName + " 发送者=" + sender + " 接收者=" + userName);
-        } else {
-            Log.w(TAG, "未能从 outgoingPushes 中移除文件: " + fileName + " 发送者=" + sender);
-        }
-        if (senderList.isEmpty()) {
-            outgoingPushes.remove(sender);
-        }
-    } else {
-        Log.w(TAG, "发送者 " + sender + " 不在 outgoingPushes 中，或 sender 为空");
-    }
-
-    // 移入已接收列表
-    List<String> received = userReceivedFiles.computeIfAbsent(userName, k -> new ArrayList<>());
-    if (!received.contains(fileName)) {
-        received.add(fileName);
-        Log.d(TAG, "文件 " + fileName + " 已加入 " + userName + " 的已接收列表");
-    }
-
-    // 记录历史（接收方）
-    String record = "接收(推送): " + destFile.getName() + " (" + (destFile.length() / 1024) + " KB) " +
-            new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(new Date());
-    MainActivity.addHistory(context, record);
-
-    return newFixedLengthResponse(Response.Status.OK, "text/plain", "确认接收成功");
-}
-
-    // ==================== 网页端拒绝接收推送 ====================
-    private Response handleRejectReceive(IHTTPSession session) {
-    Map<String, String> params = session.getParms();
-    String userNameParam = params.get("user");
-    String fileNameParam = params.get("fileName");
-    if (userNameParam == null || fileNameParam == null) {
-        return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "参数缺失");
-    }
-    String userName = userNameParam;
-    String fileName = fileNameParam;
-    try {
-        userName = URLDecoder.decode(userNameParam, "UTF-8");
-        fileName = URLDecoder.decode(fileNameParam, "UTF-8");
-    } catch (Exception e) {
-        Log.w(TAG, "解码失败，使用原值", e);
-    }
-
-    // 创建 final 副本
-    final String finalFileName = fileName;
-    final String finalUserName = userName;
-
-    Log.d(TAG, "handleRejectReceive: userName=" + userName + ", fileName=" + fileName);
-
-    if (!pendingPushes.containsKey(userName)) {
-        return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "该用户无待推送文件");
-    }
-    List<PendingPush> list = pendingPushes.get(userName);
-    PendingPush removedPush = null;
-    for (PendingPush p : list) {
-        if (p.fileName.equals(fileName)) {
-            removedPush = p;
-            break;
-        }
-    }
-    if (removedPush == null) {
-        return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "文件不存在");
-    }
-    list.remove(removedPush);
-    if (list.isEmpty()) {
-        pendingPushes.remove(userName);
-    }
-    // 删除临时文件
-    if (removedPush.tempFile != null && removedPush.tempFile.exists()) {
-        removedPush.tempFile.delete();
-        Log.d(TAG, "已删除临时文件: " + removedPush.tempFile.getAbsolutePath());
-    }
-    // 从发送方的 outgoingPushes 中移除
-    String sender = removedPush.sender;
-    if (sender != null && outgoingPushes.containsKey(sender)) {
-        boolean removed = outgoingPushes.get(sender).removeIf(p -> p.fileName.equals(finalFileName) && p.targetUser != null && p.targetUser.equals(finalUserName));
-        if (removed) {
-            Log.d(TAG, "从 outgoingPushes 中移除文件 (拒绝): " + fileName);
-        }
-        if (outgoingPushes.get(sender).isEmpty()) {
-            outgoingPushes.remove(sender);
-        }
-    }
-    return newFixedLengthResponse(Response.Status.OK, "text/plain", "已拒绝接收");
-}
-
-    // ==================== App 管理待推送 ====================
-    private Response handlePendingPushes(IHTTPSession session) {
-        Map<String, String> params = session.getParms();
-        String user = params.get("user");
-        if (user == null) {
-            return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "缺少user参数");
-        }
-        List<PendingPush> list = pendingPushes.get(user);
-        if (list == null) list = new ArrayList<>();
-        JSONArray arr = new JSONArray();
-        for (PendingPush p : list) {
-            JSONObject obj = new JSONObject();
-            try {
-                obj.put("fileName", p.fileName);
-                obj.put("fileSize", p.fileSize);
-                obj.put("downloadUrl", p.downloadUrl);
-            } catch (JSONException e) {}
-            arr.put(obj);
-        }
-        return newFixedLengthResponse(Response.Status.OK, "application/json", arr.toString());
-    }
-
-    // ==================== App 取消推送 ====================
-    private Response handleCancelPush(IHTTPSession session) {
-        Map<String, String> params = session.getParms();
-        String targetUser = params.get("target");
-        String fileName = params.get("fileName");
-        if (targetUser == null) {
-            return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "缺少target参数");
-        }
-        if (!pendingPushes.containsKey(targetUser)) {
-            return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "该用户无待推送文件");
-        }
-        List<PendingPush> list = pendingPushes.get(targetUser);
-        if (fileName == null) {
-            // 取消全部，删除所有临时文件
-            for (PendingPush p : list) {
-                if (p.tempFile != null && p.tempFile.exists()) {
-                    p.tempFile.delete();
-                }
-            }
-            pendingPushes.remove(targetUser);
-            // 也从 outgoingPushes 中移除所有发给 targetUser 的条目
-            for (Map.Entry<String, List<PendingPush>> entry : outgoingPushes.entrySet()) {
-                entry.getValue().removeIf(p -> p.targetUser != null && p.targetUser.equals(targetUser));
-                if (entry.getValue().isEmpty()) {
-                    outgoingPushes.remove(entry.getKey());
-                }
-            }
-            return newFixedLengthResponse(Response.Status.OK, "text/plain", "已取消全部");
-        } else {
-            PendingPush removed = null;
-            for (PendingPush p : list) {
-                if (p.fileName.equals(fileName)) {
-                    removed = p;
-                    break;
-                }
-            }
-            if (removed == null) {
-                return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "未找到该文件");
-            }
-            list.remove(removed);
-            if (removed.tempFile != null && removed.tempFile.exists()) {
-                removed.tempFile.delete();
-            }
-            if (list.isEmpty()) {
-                pendingPushes.remove(targetUser);
-            }
-            // 从 outgoingPushes 中移除匹配文件名和目标用户的条目
-            for (Map.Entry<String, List<PendingPush>> entry : outgoingPushes.entrySet()) {
-                entry.getValue().removeIf(p -> p.fileName.equals(fileName) && p.targetUser != null && p.targetUser.equals(targetUser));
-                if (entry.getValue().isEmpty()) {
-                    outgoingPushes.remove(entry.getKey());
-                }
-            }
-            return newFixedLengthResponse(Response.Status.OK, "text/plain", "已取消文件 " + fileName);
-        }
-    }
-
-    // ==================== 已发送待接收（网页端查看） ====================
-    private Response handleOutgoingPushes(IHTTPSession session) {
-        Map<String, String> params = session.getParms();
-        String sender = params.get("user");
-        if (sender == null) {
-            return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "缺少user参数");
-        }
-        List<PendingPush> list = outgoingPushes.get(sender);
-        if (list == null) list = new ArrayList<>();
-        JSONArray arr = new JSONArray();
-        for (PendingPush p : list) {
-            JSONObject obj = new JSONObject();
-            try {
-                obj.put("fileName", p.fileName);
-                obj.put("fileSize", p.fileSize);
-                obj.put("downloadUrl", p.downloadUrl);
-                obj.put("targetUser", p.targetUser != null ? p.targetUser : "未知");
-            } catch (JSONException e) {}
-            arr.put(obj);
-        }
-        return newFixedLengthResponse(Response.Status.OK, "application/json", arr.toString());
-    }
-
-    // ==================== 工具方法 ====================
-    private String getFileNameFromHeaders(IHTTPSession session) {
-        Map<String, String> headers = session.getHeaders();
-        String contentDisposition = headers.get("content-disposition");
-        if (contentDisposition != null) {
-            String filename = extractFileName(contentDisposition);
-            if (filename != null && !filename.isEmpty()) {
-                try {
-                    return URLDecoder.decode(filename, "UTF-8");
-                } catch (Exception e) {
-                    return filename;
-                }
-            }
-        }
-        return null;
-    }
-
-    private String extractFileName(String contentDisposition) {
-        String[] parts = contentDisposition.split(";");
-        for (String part : parts) {
-            part = part.trim();
-            if (part.startsWith("filename=")) {
-                String filename = part.substring("filename=".length());
-                if (filename.startsWith("\"") && filename.endsWith("\"")) {
-                    filename = filename.substring(1, filename.length() - 1);
-                }
-                int lastSlash = filename.lastIndexOf('/');
-                if (lastSlash != -1) {
-                    filename = filename.substring(lastSlash + 1);
-                }
-                lastSlash = filename.lastIndexOf('\\');
-                if (lastSlash != -1) {
-                    filename = filename.substring(lastSlash + 1);
-                }
-                return filename;
-            }
-        }
-        return null;
-    }
-
-    private void copyFile(File src, File dst) throws IOException {
-        // 确保目标文件的父目录存在
-        File parent = dst.getParentFile();
-        if (parent != null && !parent.exists()) {
-            parent.mkdirs();
-        }
+    private static void copyFile(File src, File dst) throws IOException {
         try (InputStream in = new FileInputStream(src);
-            OutputStream out = new FileOutputStream(dst)) {
-            byte[] buffer = new byte[8192];
+             OutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[256 * 1024];
             int len;
-            while ((len = in.read(buffer)) != -1) {
-                out.write(buffer, 0, len);
-            }
+            while ((len = in.read(buf)) != -1) out.write(buf, 0, len);
+            out.flush();
         }
-    }
-
-    private void sendProgressBroadcast(String fileName, int progress) {
-        sendProgressBroadcast(fileName, progress, null);
-    }
-
-    private void sendProgressBroadcast(String fileName, int progress, String savePath) {
-        Intent intent = new Intent(ACTION_PROGRESS);
-        intent.putExtra("fileName", fileName);
-        intent.putExtra("progress", progress);
-        if (savePath != null) {
-            intent.putExtra("savePath", savePath);
-        }
-        LocalBroadcastManager.getInstance(context).sendBroadcast(intent);
-    }
-
-    private Response serveWebPage() {
-        try {
-            AssetManager assetManager = context.getAssets();
-            InputStream inputStream = assetManager.open("index.html");
-            byte[] data = new byte[inputStream.available()];
-            inputStream.read(data);
-            inputStream.close();
-            String html = new String(data, "UTF-8");
-            return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html);
-        } catch (IOException e) {
-            e.printStackTrace();
-            return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/html", "无法加载页面");
-        }
-    }
-
-    private String getLocalIpAddress() {
-        try {
-            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
-            while (interfaces.hasMoreElements()) {
-                NetworkInterface intf = interfaces.nextElement();
-                Enumeration<InetAddress> addresses = intf.getInetAddresses();
-                while (addresses.hasMoreElements()) {
-                    InetAddress addr = addresses.nextElement();
-                    if (!addr.isLoopbackAddress() && addr.getHostAddress().indexOf(':') < 0) {
-                        return addr.getHostAddress();
-                    }
-                }
-            }
-        } catch (SocketException ex) {
-            ex.printStackTrace();
-        }
-        return null;
-    }
-
-    private String escapeJson(String str) {
-        return str.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 }

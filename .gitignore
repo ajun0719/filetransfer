@@ -9,3 +9,11 @@
 
 # Ignore Gradle build output directory
 build
+
+# 本机 SDK 路径，不应提交
+local.properties
+
+# IDE / 系统文件
+.idea
+*.iml
+.DS_Store
