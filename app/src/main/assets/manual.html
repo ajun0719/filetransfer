@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#4f6df5">
+<title>使用说明 · 阿俊快传</title>
+<style>
+:root{
+  --bg:#f4f6fb; --surface:#ffffff; --surface-2:#f2f5fb; --text:#0f172a; --muted:#69758c;
+  --faint:#94a3b8; --line:#e6eaf2; --brand:#4f6df5; --brand-2:#8b5cf6; --brand-soft:#eaeeff;
+  --ok:#12b981; --ok-soft:#dcfce7; --warn:#f59e0b; --danger:#ef4444; --danger-soft:#fee2e2;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#080d18; --surface:#111a2b; --surface-2:#172136; --text:#e9eef9; --muted:#94a3bd;
+    --faint:#6b7a94; --line:#22304a; --brand:#7c93ff; --brand-2:#a78bfa; --brand-soft:#1c2540;
+    --ok:#34d399; --ok-soft:#12332a; --warn:#fbbf24; --danger:#f87171; --danger-soft:#3a1d1d;
+  }
+}
+html[data-theme="dark"]{
+  --bg:#080d18; --surface:#111a2b; --surface-2:#172136; --text:#e9eef9; --muted:#94a3bd;
+  --faint:#6b7a94; --line:#22304a; --brand:#7c93ff; --brand-2:#a78bfa; --brand-soft:#1c2540;
+  --ok:#34d399; --ok-soft:#12332a; --warn:#fbbf24; --danger:#f87171; --danger-soft:#3a1d1d;
+}
+html[data-theme="light"]{
+  --bg:#f4f6fb; --surface:#ffffff; --surface-2:#f2f5fb; --text:#0f172a; --muted:#69758c;
+  --faint:#94a3b8; --line:#e6eaf2; --brand:#4f6df5; --brand-2:#8b5cf6; --brand-soft:#eaeeff;
+  --ok:#12b981; --ok-soft:#dcfce7; --warn:#f59e0b; --danger:#ef4444; --danger-soft:#fee2e2;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{
+  margin:0; background:var(--bg); color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
+  font-size:14.5px; line-height:1.68;
+  padding:16px 16px 40px; max-width:820px; margin:0 auto;
+  -webkit-font-smoothing:antialiased;
+  word-break:break-word;
+}
+h1,h2,h3,p,ul,ol{margin:0}
+a{color:var(--brand);text-decoration:none}
+code{
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  font-size:12.5px; background:var(--surface-2); border:1px solid var(--line);
+  border-radius:6px; padding:1px 5px;
+}
+
+/* 头部 */
+.hero{
+  background:linear-gradient(135deg,#4f6df5,#8b5cf6);
+  border-radius:22px; padding:22px 20px; color:#fff; margin-bottom:16px;
+}
+.hero .tag{
+  display:inline-block; font-size:11px; font-weight:700; letter-spacing:.4px;
+  background:rgba(255,255,255,.18); border-radius:999px; padding:3px 10px; margin-bottom:10px;
+}
+.hero h1{font-size:22px; font-weight:800; letter-spacing:.3px}
+.hero p{font-size:12.5px; color:rgba(255,255,255,.86); margin-top:6px}
+
+/* 卡片 */
+.card{
+  background:var(--surface); border:1px solid var(--line); border-radius:18px;
+  padding:16px 16px 6px; margin-bottom:14px;
+}
+.card > h2{
+  font-size:15.5px; font-weight:800; letter-spacing:.2px;
+  display:flex; align-items:center; gap:8px; margin-bottom:10px;
+}
+.card h2 .n{
+  width:22px; height:22px; border-radius:8px; flex:0 0 auto;
+  background:var(--brand-soft); color:var(--brand);
+  font-size:12px; font-weight:800; display:grid; place-items:center;
+}
+.card h3{font-size:13.5px; font-weight:700; margin:14px 0 6px}
+.card p, .card li{font-size:13.5px; color:var(--text)}
+.card p{margin-bottom:10px}
+.card ul,.card ol{padding-left:18px; margin:0 0 12px}
+.card li{margin-bottom:5px; color:var(--muted)}
+.card li b, .card p b{color:var(--text)}
+.muted{color:var(--muted); font-size:12.5px}
+
+/* 步骤 */
+.steps{counter-reset:s; padding-left:0; list-style:none; margin-bottom:12px}
+.steps li{
+  counter-increment:s; position:relative; padding-left:34px; margin-bottom:12px;
+  color:var(--text); font-size:13.5px;
+}
+.steps li::before{
+  content:counter(s); position:absolute; left:0; top:1px;
+  width:23px; height:23px; border-radius:50%;
+  background:var(--brand); color:#fff; font-size:12px; font-weight:700;
+  display:grid; place-items:center;
+}
+
+/* 表格 */
+.table{width:100%; border-collapse:collapse; margin:4px 0 12px; font-size:13px}
+.table th,.table td{
+  text-align:left; padding:9px 8px; border-bottom:1px solid var(--line); vertical-align:top;
+}
+.table th{font-size:12px; color:var(--faint); font-weight:700; letter-spacing:.3px}
+.table td:first-child{white-space:nowrap; color:var(--text); font-weight:600}
+.table td{color:var(--muted)}
+.table tr:last-child td{border-bottom:none}
+
+/* 提示块 */
+.note{
+  border-radius:12px; padding:11px 12px; font-size:12.5px; line-height:1.65;
+  background:var(--surface-2); color:var(--muted); margin:4px 0 12px;
+  border-left:3px solid var(--brand);
+}
+.note.warn{background:var(--danger-soft); border-left-color:var(--danger); color:var(--text)}
+.note.ok{background:var(--ok-soft); border-left-color:var(--ok); color:var(--text)}
+.note b{color:var(--text)}
+
+/* 路径 */
+.path{
+  display:block; font-family:ui-monospace,Menlo,Consolas,monospace;
+  font-size:12px; background:var(--surface-2); border:1px dashed var(--line);
+  border-radius:10px; padding:9px 11px; margin:2px 0 12px; color:var(--text);
+  white-space:normal; word-break:break-all; line-height:1.6;
+}
+
+/* 问答 */
+.qa{margin-bottom:12px}
+.qa .q{font-size:13.5px; font-weight:700; margin-bottom:3px}
+.qa .a{font-size:13px; color:var(--muted)}
+
+/* 能力标签 */
+.tags{display:flex; flex-wrap:wrap; gap:7px; margin-bottom:12px}
+.tags span{
+  font-size:11.5px; font-weight:600; color:var(--brand); background:var(--brand-soft);
+  border-radius:999px; padding:4px 10px;
+}
+
+footer{
+  text-align:center; font-size:11.5px; color:var(--faint); line-height:1.9;
+  padding-top:4px;
+}
+</style>
+</head>
+<body>
+
+<div class="hero">
+  <div class="tag">使用说明书 · v2.3</div>
+  <h1>阿俊快传</h1>
+  <p>手机开服务，其他设备扫码就能互传文件。<br>只在局域网内 · 不压缩 · 不限大小</p>
+</div>
+
+<div class="card">
+  <h2><span class="n">✓</span>能做什么</h2>
+  <div class="tags">
+    <span>扫码即连</span><span>不限大小</span><span>断点续传</span>
+    <span>多设备同时传</span><span>锁屏继续</span><span>不用装客户端</span>
+  </div>
+  <ul>
+    <li>手机 → 电脑 / 平板 / 另一台手机（浏览器收）</li>
+    <li>电脑 / 平板 / 手机浏览器 → 手机</li>
+    <li>浏览器 ↔ 浏览器（手机只做中转）</li>
+    <li>任意文件类型：照片、视频、压缩包、安装包、几十 GB 的大文件都行</li>
+  </ul>
+</div>
+
+<div class="card">
+  <h2><span class="n">1</span>三步开始</h2>
+  <ol class="steps">
+    <li>手机连上 <b>同一个 Wi-Fi</b>（或开热点），打开 App。</li>
+    <li>点 <b>启动服务</b>，顶部出现二维码和地址（如 <code>http://192.168.1.5:8080</code>）。</li>
+    <li>其他设备 <b>扫码</b> 或在浏览器 <b>输入地址</b>，页面打开即连上。</li>
+  </ol>
+  <div class="note">
+    二维码太小扫不到？点二维码可放大。地址也可以点「复制」发给别人手输。
+    端口默认 8080，被占用会自动往后顺延，请以界面显示的地址为准。
+  </div>
+  <div class="note ok">
+    第一次打开会有 3 步引导，可以随时跳过；想再看一次：点底部「保存到…」那一行 → 设置 → 新手引导。<br>
+    长按二维码区域可以查看<b>连接诊断</b>：服务状态、端口、以及本机所有可用地址，排查"对方连不上"时很有用。
+  </div>
+  <div class="note">
+    <b>设备名称</b>默认取系统的设备名（设置 → 关于手机 → 设备名称），取不到就用机型；想改：底部「保存到…」→ 设置 → 设备名称，
+    留空即恢复系统名称。<b>网页端</b>想改自己在列表里的名字，点右上角那个带 ✎ 的名字即可。
+  </div>
+</div>
+
+<div class="card">
+  <h2><span class="n">2</span>怎么发、怎么收</h2>
+  <table class="table">
+    <tr><th>方向</th><th>操作</th></tr>
+    <tr><td>手机 → 对方</td><td>App 点底部「发送文件」→ 选文件 → 勾选设备 → 发送；对方在网页点「接收」即可下载。</td></tr>
+    <tr><td>对方 → 手机</td><td>网页选文件 → 勾选手机那一项（显示的是你的设备名）→ 发送；手机弹通知，点「接收」后自动存进下载目录。</td></tr>
+    <tr><td>网页 ↔ 网页</td><td>两边都打开同一个地址，互相勾选对方即可，手机只做中转。</td></tr>
+  </table>
+  <p class="muted">接收方必须点「接收」文件才会真正落地，避免误收；也可以一键「全部接收」或「拒绝」。</p>
+</div>
+
+<div class="card">
+  <h2><span class="n">3</span>待接收的文件存在哪？会自动清掉吗？</h2>
+  <p>还没被接收的文件，先放在 App 的<b>私有暂存目录</b>里（不是相册，也不是「下载」目录）：</p>
+  <span class="path">Android/data/com.ajun.filetransfer/files/staging</span>
+  <p class="muted">文件管理器里默认看不到这个目录；卸载 App 会一并删除。</p>
+
+  <h3>清理规则</h3>
+  <table class="table">
+    <tr><th>情况</th><th>什么时候删</th></tr>
+    <tr><td>对方拒绝 / 我撤销</td><td>立即删除</td></tr>
+    <tr><td>手机接收完成</td><td>文件落进「下载/阿俊快传」后，暂存副本 <b>立即删除</b></td></tr>
+    <tr><td>对方已下载完成</td><td>保留 <b>2 小时</b>方便对方重新下载，之后自动清理</td></tr>
+    <tr><td>一直没人接收</td><td><b>30 分钟</b>后自动清理</td></tr>
+    <tr><td>App 进程结束</td><td>下次启动时清空整个暂存目录</td></tr>
+  </table>
+
+  <div class="note ok">
+    <b>同一份文件发给多台设备时只存一份</b>，按引用计数管理：最后一个人用完才会真正删除，不会重复占空间。
+  </div>
+  <div class="note warn">
+    暂停服务（点「停止服务」）不会删掉待接收文件，重新启动服务后对方还能继续收；
+    但如果 App 被系统彻底回收，这些临时文件会随暂存目录一起清掉，需要重新发一次。
+  </div>
+</div>
+
+<div class="card">
+  <h2><span class="n">4</span>断点续传怎么用</h2>
+  <ul>
+    <li><b>网页上传中断</b>：重新选择<b>同一个文件</b>再发一次，进度会自动从断点继续（会先跳回已传部分）。</li>
+    <li><b>网页下载中断</b>：浏览器下载管理器里点「继续」，服务端支持断点续传，不用从头下。</li>
+    <li><b>手机发出去对方没下完</b>：文件还在手机上，对方回来点「继续下载」就行。</li>
+  </ul>
+  <div class="note">判断是不是同一个文件，看「文件名 + 大小」；改名后会被当成新文件从头上传。</div>
+</div>
+
+<div class="card">
+  <h2><span class="n">5</span>接收的文件在哪</h2>
+  <span class="path">Download/阿俊快传/</span>
+  <p class="muted">
+    Android 10 及以上通过系统下载目录写入，不需要存储权限，文件管理器和电脑都能看到；
+    同名文件会自动加 (1)、(2)。想换子目录：App 底部「保存到：下载/…」那一行点开即可修改。
+  </p>
+</div>
+
+<div class="card">
+  <h2><span class="n">6</span>常见问题</h2>
+
+  <div class="qa">
+    <div class="q">二维码没显示出来？</div>
+    <div class="a">先确认服务已启动（顶部显示「运行中」）。仍不显示就长按二维码区域，看「连接诊断」里的状态和地址，再手动把地址输进浏览器即可，不影响传输。</div>
+  </div>
+  <div class="qa">
+    <div class="q">其他设备打不开地址？</div>
+    <div class="a">确认在同一个 Wi-Fi / 热点下；路由器如果开了「AP 隔离」，设备之间会互相不可见，需要在路由器里关掉；电脑防火墙也可能拦了 8080–8099 端口。长按二维码可以看到本机所有可用地址，逐个试一下。</div>
+  </div>
+  <div class="qa">
+    <div class="q">界面提示「没有可用的局域网地址」？</div>
+    <div class="a">说明手机当前只有移动数据。先连 Wi-Fi 或开热点再启动服务。</div>
+  </div>
+  <div class="qa">
+    <div class="q">手机发文件时为什么要等一下？</div>
+    <div class="a">发送前会把文件复制一份到暂存目录（为了支持对方多次下载和断点续传），大文件需要约等量的可用空间，界面会显示准备进度。</div>
+  </div>
+  <div class="qa">
+    <div class="q">传大文件时屏幕要一直亮着吗？</div>
+    <div class="a">不需要。服务持有息屏锁和 Wi-Fi 锁，锁屏、切后台都能继续传；但手机开省电模式仍可能限制网速，传大文件时建议插上电。</div>
+  </div>
+  <div class="qa">
+    <div class="q">为什么网页端中文文件名不乱码了？</div>
+    <div class="a">下载响应同时带了 ASCII 兜底名和标准 UTF-8 文件名编码（RFC 5987），主流浏览器都能正确识别。</div>
+  </div>
+  <div class="qa">
+    <div class="q">关掉网页后，手机上的列表什么时候消失？</div>
+    <div class="a">关闭标签页会主动通知手机，<b>约 2 秒</b>内从「在线设备」里移除；如果是拔网线、断网这类异常掉线，最长 <b>65 秒</b>没有心跳才会被判定离线。浏览器切到后台时定时器会被系统节流，但不会掉线。</div>
+  </div>
+  <div class="qa">
+    <div class="q">为什么别的设备上看到的是我的手机型号？</div>
+    <div class="a">因为你没改过名字，默认取的是系统设备名；系统里没设过就退回机型。去 App 的「设置 → 设备名称」改一个你喜欢的名字，其他设备上会立刻更新。</div>
+  </div>
+  <div class="qa">
+    <div class="q">在线设备能看到型号和 IP 吗？</div>
+    <div class="a">能。手机 App 端显示真实机型（如 Xiaomi 14）和局域网 IP；浏览器访问的设备显示系统 · 浏览器（如 iPad · Safari）和 IP。<br>浏览器出于隐私不会暴露具体机型，所以网页侧的设备只能看到系统和 IP —— 想要型号就让对方也装 App。</div>
+  </div>
+</div>
+
+<div class="card">
+  <h2><span class="n">!</span>安全提醒</h2>
+  <ul>
+    <li>只在局域网内传输，数据不经过任何云端。</li>
+    <li>服务<b>没有密码</b>：同一网段里拿到地址的人都能访问。公共 Wi-Fi 下用完请点「停止服务」。</li>
+    <li>接收方必须手动确认，避免被陌生人直接塞文件。</li>
+  </ul>
+</div>
+
+<footer>
+  阿俊快传 v2.3 · 局域网直传<br>
+  传输协议：分片上传 + Range 下载 · 前台服务常驻
+</footer>
+
+</body>
+</html>
